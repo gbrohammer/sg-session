@@ -33,6 +33,11 @@ except ImportError:
     print("SKIP: python3-msal is not installed")
     sys.exit(77)
 
+# the interactive sign-in registers the ms-appx-web: handler in the person's XDG directories: never the
+# real ones of whoever runs the tests
+_XDG = tempfile.TemporaryDirectory()
+os.environ["XDG_DATA_HOME"] = os.path.join(_XDG.name, "data")
+os.environ["XDG_CONFIG_HOME"] = os.path.join(_XDG.name, "config")
 wam = load("sg-wam-msal")
 OID, TID = "259ddaad-e559-465e-83ce-2411d2a4bfb9", "5f407884-cc81-44c0-a9ff-ccdd10e1452c"
 HOME = OID + "." + TID
@@ -90,6 +95,44 @@ class AccountHint(unittest.TestCase):
 
     def test_a_hint_for_another_tenant_does_not_match(self):
         self.assertIsNone(wam.find_account(FakeApp(), {"login_hint": office_hint(tid="00000000-0000-0000-0000-000000000000")}))
+
+
+def jwt(claims):
+    body = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=")
+    return "e30." + body + ".sig"
+
+
+MSA_HOME = "00000000-0000-0000-0123-456789abcdef.9188040d-6c67-4c5b-b112-36a304b66dad"
+MSA_ACCOUNT = {"home_account_id": MSA_HOME, "username": "someone@outlook.com", "environment": "login.microsoftonline.com",
+               "realm": "consumers", "local_account_id": "00000000-0000-0000-0123-456789abcdef"}
+
+
+class PersonalAccountId(unittest.TestCase):
+    """A personal Microsoft account's WebAccount id is its PUID, as the Windows broker's is."""
+
+    def app(self):
+        return FakeApp([ACCOUNT, MSA_ACCOUNT], entries={wam.msal.TokenCache.CredentialType.ID_TOKEN: [
+            {"home_account_id": MSA_HOME, "secret": jwt({"puid": "0003bffd12a4c5e6", "oid": "x"})}]})
+
+    def test_the_puid_upper_case(self):
+        self.assertEqual(wam.wam_account_id(self.app(), MSA_ACCOUNT), "0003BFFD12A4C5E6")
+        self.assertEqual(wam.describe(self.app(), MSA_ACCOUNT)["wam_account_id"], "0003BFFD12A4C5E6")
+
+    def test_a_work_account_keeps_its_home_account_id(self):
+        self.assertIsNone(wam.wam_account_id(self.app(), ACCOUNT))
+        self.assertNotIn("wam_account_id", wam.describe(self.app(), ACCOUNT))
+
+    def test_no_puid_no_id(self):
+        app = FakeApp([MSA_ACCOUNT], entries={wam.msal.TokenCache.CredentialType.ID_TOKEN: [
+            {"home_account_id": MSA_HOME, "secret": jwt({"oid": "x"})}]})
+        self.assertIsNone(wam.wam_account_id(app, MSA_ACCOUNT))
+
+    def test_found_by_puid_or_home_account_id(self):
+        app = self.app()
+        self.assertIs(wam.find_account(app, {"account_id": "0003BFFD12A4C5E6"}), MSA_ACCOUNT)
+        self.assertIs(wam.find_account(app, {"account_id": "0003bffd12a4c5e6"}), MSA_ACCOUNT)
+        self.assertIs(wam.find_account(app, {"account_id": MSA_HOME}), MSA_ACCOUNT)
+        self.assertIsNone(wam.find_account(app, {"account_id": "FFFFFFFFFFFFFFFF"}))
 
 
 class AnswerFields(unittest.TestCase):
@@ -195,13 +238,33 @@ class RedirectHandBack(unittest.TestCase):
                 threading.Thread(target=hand_back, daemon=True).start()
                 return mock.Mock()
 
-            with mock.patch.dict(os.environ, env), mock.patch.object(wam.subprocess, "Popen", side_effect=browser):
+            with mock.patch.dict(os.environ, env), mock.patch.object(wam.subprocess, "Popen", side_effect=browser), \
+                    mock.patch.object(wam, "ensure_redirect_handler"):
                 res = wam.interactive_sign_in(app, {"client_id": CLIENT, "login_hint": "mfinagler@efmpc.com"}, ["s"])
             self.assertEqual(res, {"access_token": "at"})
             self.assertEqual(app.initiate_auth_code_flow.call_args[1]["redirect_uri"], redirect)
             self.assertEqual(app.initiate_auth_code_flow.call_args[1]["login_hint"], "mfinagler@efmpc.com")
             self.assertEqual(app.acquire_token_by_auth_code_flow.call_args[0][1], {"code": "abc", "state": "xyz"})
             self.assertFalse(os.path.exists(os.path.join(run, "sg-wam-redirect-%d.sock" % os.getuid())))
+
+    def test_the_handler_is_registered_in_the_persons_folders(self):
+        with tempfile.TemporaryDirectory() as home:
+            data, config = os.path.join(home, "data"), os.path.join(home, "config")
+            os.makedirs(config)
+            with open(os.path.join(config, "mimeapps.list"), "w") as f:
+                f.write("[Default Applications]\nx-scheme-handler/ms-appx-web=old.desktop\ntext/html=b.desktop\n")
+            with mock.patch.dict(os.environ, {"XDG_DATA_HOME": data, "XDG_CONFIG_HOME": config}), \
+                    mock.patch.object(wam.shutil, "which", return_value=None):
+                wam.ensure_redirect_handler()
+            with open(os.path.join(data, "applications", "sg-wam-redirect.desktop")) as f:
+                entry = f.read()
+            self.assertIn("MimeType=x-scheme-handler/ms-appx-web;", entry)
+            self.assertIn(os.path.realpath(os.path.join(SRC, "sg-wam-redirect")).replace("\\", "\\\\"), entry)
+            with open(os.path.join(config, "mimeapps.list")) as f:
+                mime = f.read()
+            self.assertIn("x-scheme-handler/ms-appx-web=sg-wam-redirect.desktop", mime)
+            self.assertNotIn("old.desktop", mime)
+            self.assertIn("text/html=b.desktop", mime)
 
     def test_the_redirect_with_no_one_waiting_is_ignored(self):
         with tempfile.TemporaryDirectory() as run:

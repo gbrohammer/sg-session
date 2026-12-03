@@ -45,6 +45,8 @@ import msal  # noqa: E402
 CACHE_DIR = os.path.join(os.environ.get("XDG_DATA_HOME", os.path.expanduser("~/.local/share")), "stained-glass", "wam")
 CACHE_FILE = os.path.join(CACHE_DIR, "msal-cache.bin")
 RESERVED = {"openid", "profile", "offline_access"}
+# the tenant of personal Microsoft accounts, as MSAL records them ("consumers") and as tokens name it
+MSA_TENANTS = {"consumers", "9188040d-6c67-4c5b-b112-36a304b66dad"}
 
 
 def load_cache():
@@ -243,6 +245,29 @@ def account_ids_from_hint(hint):
     return fields.get(1), fields.get(2)
 
 
+def jwt_claims(token):
+    try:
+        part = token.split(".")[1]
+        return json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)))
+    except (AttributeError, IndexError, ValueError):
+        return {}
+
+
+def wam_account_id(app, acc):
+    """The id the Windows broker gives a personal Microsoft account's WebAccount: its PUID, sixteen
+    upper-case hex digits (the puid claim of its id tokens). MSAL in Teams' OneAuth takes the account
+    from it and fails the whole answer (error 1001) for an "<oid>.<tenant>" id. Work accounts keep
+    their home account id. None when no id token names the PUID."""
+    if (acc.get("realm") or "").lower() not in MSA_TENANTS:
+        return None
+    for e in app.token_cache.find(msal.TokenCache.CredentialType.ID_TOKEN,
+                                  query={"home_account_id": acc.get("home_account_id")}):
+        puid = jwt_claims(e.get("secret")).get("puid")
+        if isinstance(puid, str) and len(puid) == 16 and all(c in "0123456789abcdefABCDEF" for c in puid):
+            return puid.upper()
+    return None
+
+
 def find_account(app, req):
     accounts = app.get_accounts()
     want = req.get("account_id")
@@ -257,7 +282,8 @@ def find_account(app, req):
                 return acc
         return None
     for acc in accounts:
-        if want and acc.get("home_account_id") == want:
+        if want and (acc.get("home_account_id") == want or
+                     (len(want) == 16 and (wam_account_id(app, acc) or "") == want.upper())):
             return acc
     for acc in accounts:
         if hint and (acc.get("username") or "").lower() == hint:
@@ -292,10 +318,14 @@ def fill_from_cache(app, res, acc, scopes):
             res["scope"] = " ".join(scopes)
 
 
-def describe(acc):
-    return {"home_account_id": acc.get("home_account_id"), "username": acc.get("username"),
-            "environment": acc.get("environment"), "realm": acc.get("realm"),
-            "local_account_id": acc.get("local_account_id")}
+def describe(app, acc):
+    out = {"home_account_id": acc.get("home_account_id"), "username": acc.get("username"),
+           "environment": acc.get("environment"), "realm": acc.get("realm"),
+           "local_account_id": acc.get("local_account_id")}
+    wid = wam_account_id(app, acc)
+    if wid:
+        out["wam_account_id"] = wid
+    return out
 
 
 def run(req):
@@ -306,7 +336,7 @@ def run(req):
     mode = req["mode"]
 
     if mode == "accounts":
-        return {"ok": True, "result": {"accounts": [describe(a) for a in app.get_accounts()]}}
+        return {"ok": True, "result": {"accounts": [describe(app, a) for a in app.get_accounts()]}}
 
     if mode == "silent":
         acc = find_account(app, req)
@@ -326,7 +356,7 @@ def run(req):
             or find_account(app, req)
         res = dict(res)
         fill_from_cache(app, res, acc, scopes)
-        res["account"] = describe(acc) if acc else None
+        res["account"] = describe(app, acc) if acc else None
         return {"ok": True, "result": res}
     err = res.get("error", "unknown")
     return {"ok": False, "error": err, "error_description": res.get("error_description", ""),
