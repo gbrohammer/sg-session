@@ -1,4 +1,4 @@
-#!/usr/bin/python3
+#!/usr/bin/env python3
 """sg-wam-msal: the Linux side of the Stained Glass Web Account Manager provider.
 
 The wine-sg provider (windows.security.authentication.web.core) hands every
@@ -10,7 +10,9 @@ silent requests.
 
   sg-wam-msal < REQUEST.json
 
-Needs python3-msal. The token cache is ~/.local/share/stained-glass/wam/msal-cache.bin
+Needs MSAL: python3-msal, or a pure-Python copy in ../lib/sg-wam-msal/python next to this
+program (msal, requests, urllib3, idna, certifi, charset_normalizer, jwt), so it runs on any
+python3 >= 3.10 without installing anything -- an immutable system included. The token cache is ~/.local/share/stained-glass/wam/msal-cache.bin
 (mode 0600). A browser sign-in ends on ms-appx-web://Microsoft.AAD.BrokerPlugin/<client id>,
 the redirect Office's own application registration accepts; sg-wam-redirect is that
 scheme's handler and passes the final URL back to this program over a socket in
@@ -27,12 +29,18 @@ reads standard output and standard error together, so the marker finds it).
 import base64
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
 import urllib.parse
 
-import msal
+HERE = os.path.dirname(os.path.realpath(__file__))
+VENDOR = os.path.join(os.path.dirname(HERE), "lib", "sg-wam-msal", "python")
+if os.path.isdir(VENDOR):
+    sys.path.insert(0, VENDOR)
+
+import msal  # noqa: E402
 
 CACHE_DIR = os.path.join(os.environ.get("XDG_DATA_HOME", os.path.expanduser("~/.local/share")), "stained-glass", "wam")
 CACHE_FILE = os.path.join(CACHE_DIR, "msal-cache.bin")
@@ -74,6 +82,102 @@ def socket_path():
     return os.path.join(rt, "sg-wam-redirect-%d.sock" % os.getuid())
 
 
+def desktop_exec_quote(path):
+    """A path as a desktop entry's Exec argument. The freedesktop rules: quoted, with \\ " ` $
+    escaped by a backslash; then the string escape, applied first when it is read, doubles
+    every backslash (a literal $ is written \\\\$)."""
+    out = path
+    for c in '\\"`$':
+        out = out.replace(c, "\\" + c)
+    return '"%s"' % out.replace("\\", "\\\\")
+
+
+def write_if_changed(path, text):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            if f.read() == text:
+                return False
+    except OSError:
+        pass
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = "%s.%d.tmp" % (path, os.getpid())
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+    os.replace(tmp, path)
+    return True
+
+
+def set_default_handler(mimeapps, mime, desktop):
+    """MIME=DESKTOP under [Default Applications] in a mimeapps.list, the rest of it as it is."""
+    try:
+        with open(mimeapps, "r", encoding="utf-8") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        lines = []
+    want = "%s=%s" % (mime, desktop)
+    section, start, done = None, None, False
+    for i, line in enumerate(lines):
+        t = line.strip()
+        if t.startswith("[") and t.endswith("]"):
+            section = t
+            if t == "[Default Applications]":
+                start = i
+            continue
+        if section == "[Default Applications]" and t.split("=", 1)[0].strip() == mime:
+            if t == want:
+                return False
+            lines[i] = want
+            done = True
+    if not done:
+        if start is None:
+            if lines and lines[-1].strip():
+                lines.append("")
+            lines += ["[Default Applications]", want]
+        else:
+            lines.insert(start + 1, want)
+    return write_if_changed(mimeapps, "\n".join(lines) + "\n")
+
+
+def ensure_redirect_handler():
+    """The browser hands ms-appx-web: links to sg-wam-redirect, next to this program: its desktop
+    entry and the scheme's default, in the person's own folders (the freedesktop way every desktop
+    and the portal that sandboxed browsers ask follow), made or mended before each browser sign-in
+    -- nothing has to be set up by hand, and a stale handler from before is replaced."""
+    handler = os.path.join(HERE, "sg-wam-redirect")
+    if not os.access(handler, os.X_OK):
+        return
+    data = os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
+    config = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+    apps = os.path.join(data, "applications")
+    entry = ("[Desktop Entry]\nType=Application\nName=Microsoft sign-in redirect\n"
+             "Comment=Hands the end of a Microsoft sign-in back to the program waiting for it\n"
+             "Exec=%s %%u\nNoDisplay=true\nTerminal=false\nMimeType=x-scheme-handler/ms-appx-web;\n"
+             % desktop_exec_quote(handler))
+    try:
+        changed = write_if_changed(os.path.join(apps, "sg-wam-redirect.desktop"), entry)
+        changed |= set_default_handler(os.path.join(config, "mimeapps.list"),
+                                       "x-scheme-handler/ms-appx-web", "sg-wam-redirect.desktop")
+    except OSError:
+        return
+    if changed and shutil.which("update-desktop-database"):
+        subprocess.run(["update-desktop-database", apps], stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, check=False)
+
+
+def open_browser(url):
+    """The person's browser, by whatever this desktop offers."""
+    for cmd in (["xdg-open"], ["gio", "open"], ["kde-open"], ["kde-open5"], ["exo-open"]):
+        if shutil.which(cmd[0]):
+            try:
+                subprocess.Popen(cmd + [url], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL, start_new_session=True)
+                return True
+            except OSError:
+                continue
+    import webbrowser
+    return webbrowser.open(url)
+
+
 def interactive_sign_in(app, req, scopes):
     """Auth-code + PKCE in the person's browser. Office's application registration takes no
     loopback redirect, so the browser ends on its broker redirect, which sg-wam-redirect
@@ -97,8 +201,10 @@ def interactive_sign_in(app, req, scopes):
     os.chmod(path, 0o600)
     srv.listen(1)
     srv.settimeout(300)
+    ensure_redirect_handler()
     try:
-        subprocess.Popen(["xdg-open", flow["auth_uri"]], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if not open_browser(flow["auth_uri"]):
+            return {"error": "access_denied", "error_description": "no browser could be opened"}
         while True:
             conn, _ = srv.accept()
             with conn:
